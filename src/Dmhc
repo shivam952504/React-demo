@@ -1,0 +1,181 @@
+I took out only what you have to build, and left out stakeholders, budget, change management and the glossary. I read this from your photos, and a few pages are cut off at the bottom. Check the final spec for any detail that matters.
+
+1. The system in one line
+
+Each day it takes PDM raw data plus TX-record call audio, then matches them, transcribes the audio and scores it. It outputs a 77-column audit tracker, instant zero-tolerance alerts and a bi-weekly anomaly report.
+
+Pipeline: Ingest → mask PHI → deduplicate → match audio → transcribe → score → output → alert
+
+2. What to build, stage by stage
+
+Ingestion (FR-01)
+
+	•	Input is a daily PDM batch, CSV or XLSX. Fields: Username, Provider Name, Phone, Survey Type, Health Plan, Status, Urgent/Non-Urgent/Q3/Q4 fields, Comments, 3-step protocol.
+	•	Parse 100% of rows without schema failure.
+	•	NPI must be hashed or masked internally and never appear in external exports.
+
+Deduplication (FR-02)
+
+	•	One call can appear as several rows, one per health plan.
+	•	Group rows by Agent + Phone + Call Timestamp. Transcribe and score once, then copy the result to every plan row.
+	•	Keep a # Records count. Example: a call shared by 4 plans is audited once and fills all 4 rows.
+	•	The exact key is still an open question (OQ-01), so make it configurable.
+
+Audio matching (FR-03)
+
+	•	Primary match is Call ID.
+	•	Fallback when Call ID is null or wrong: normalized 10-digit phone + survey completion timestamp, within a configurable ± window.
+	•	No match: flag "Audio Missing". Multiple possible matches: flag for human review.
+	•	Target is ≥98% linkage.
+
+Transcription
+
+	•	Dual-channel (agent and provider), with speaker labels and language detection. Language detection is needed to catch regional-language zero-tolerance calls.
+	•	Target WER is ≤12% on clear English.
+	•	Route low-confidence audio segments to a human.
+	•	Keep timestamped transcript snippets and confidence scores for every score, so QA can audit the bot (NFR-04).
+
+3. Scoring rules
+
+Call Quality: 21 parameters, 1 point each (pass = 1, fail = 0, NA allowed)
+
+Group	Params
+Opening (7)	Greeting, agent name, company "Sutherland", health plan, asks contact name, recording disclosure, call purpose
+Content (3)	Gathers all appointment details, no redundant questions, answers contact's questions accurately
+Verification (1)	Provider/doctor/facility name verified (fuzzy match against PDM)
+Soft skills (9)	Active listening, polite words, no interruption (overlap detection), speech rate (WPM range), probing, clear speech, no profanity or rudeness, no filler words or "Sir/Ma'am", NATO phonetic alphabet
+Ending (1)	Approved closing script and thanks
+
+Details that affect code:
+
+	•	Pseudo names are accepted. Do not penalize a spoken name that differs from the PDM username.
+	•	Health plan: it matches a master list. Whether short forms like "Anthem" are accepted or only full legal names is open (OQ-03). Build a strict/short toggle in config.
+	•	Rollup columns: Total Points (21), Number of Defects, Defective Points, and Accuracy % = (Total − Defective) / Total × 100.
+
+System Quality: 15 parameters, compared against PDM fields
+
+	1. 	Contact name (fuzzy match)
+	2. 	Urgent date
+	3. 	Urgent time and AM/PM
+	4. 	Urgent modality
+	5. 	Non-urgent date
+	6. 	Non-urgent time and AM/PM
+	7. 	Non-urgent modality
+	8. 	Q3 follow-up time (NPMH only)
+	9. 	Q3 follow-up date (NPMH only)
+	10. 	Q3 follow-up modality (NPMH only)
+	11. 	Q4 urgent wait-time standard: Yes/No plus a reason in comments if the window was missed
+	12. 	Additional questions captured (exception cases only)
+	13. 	Questions probed verbatim per script
+	14. 	Call documentation complete (caveats, dialed or transferred numbers, contact name in comments)
+	15. 	Final status correct (Eligible, Ineligible or Refused)
+
+	•	Modality values are In-person, Telehealth or Either.
+	•	Total points depend on survey type: PCP/SPC/PSY = 12, NPMH = 14, Ancillary = 7, Ineligible = 4 (params 1, 13, 14, 15 only). The same rollup columns apply.
+	•	Date rule (FR-12): if someone says "the 15th" without a month, infer the month from the survey completion date. This catches month typos such as "20" vs "28".
+
+Timely Access matrix (used for Q4 and the anomaly checks):
+
+Survey type	Urgent window	Non-urgent window	Q3 follow-up
+PCP	48 hrs	10 business days	n/a
+Specialist	96 hrs	15 business days	n/a
+BH Psychiatrist	96 hrs	15 business days	n/a
+BH NPMH	96 hrs	10 business days	10 business days
+Ancillary	n/a	15 business days	n/a
+
+Ancillary modality rules still need confirmation (DEP-05).
+
+4. Zero-tolerance auto-fail (FR-14), the highest-priority rule
+
+Any one of these makes the call fail automatically:
+
+	1. 	A call was completed with data but marked Ineligible in PDM.
+	2. 	Regional language spoken by the agent.
+	3. 	Profanity, rudeness or unprofessional behavior.
+	4. 	A PHI breach or background personal chatter.
+
+When one fires:
+
+	•	Flag the record Auto-Fail.
+	•	Skip normal scoring.
+	•	Alert the Operations Supervisor within 4 hours of batch ingestion.
+	•	The email routing list is still pending (DEP-04).
+
+5. Nine anomaly checks (AC-01 to AC-09), reported bi-weekly or monthly
+
+	1. 	Weird dates: next year, weekend, AM/PM swapped, or "20" vs "28".
+	2. 	Call placed outside 8:00 AM–5:00 PM local time.
+	3. 	Screen recording file exists for the audited call.
+	4. 	The dialed phone number is documented in comments.
+	5. 	Non-urgent date is on or after the urgent date.
+	6. 	US holiday and weekend check on call and appointment dates.
+	7. 	3-step protocol order in the raw data: Fax → Email → Phone.
+	8. 	Appointment time falls outside clinic hours.
+	9. 	Survey completion date is later than the appointment date.
+
+You need a US holiday calendar and a screen-recording storage path.
+
+6. Probing scenarios (FR-16, "Should Have")
+
+There are 16 call scenarios, each with required agent behavior. Examples:
+
+	•	Fully booked: probe for the earliest date.
+	•	Provider on leave: ask the return date.
+	•	Walk-in only: confirm the policy and today's date + 30 minutes.
+	•	Provider deceased: condolences, then close.
+	•	Wrong number: confirm the phone and address.
+	•	Fax tone or busy: log the attempt and the research.
+
+These need scenario detection first, then a per-scenario checklist.
+
+7. Output (BR-08)
+
+The tracker must use the exact schema of the ops team's audit sheet, 77 columns:
+
+Section	Columns	Contents
+1. Metadata	26	Month, File Name, QA Date, QA Name (set to the bot ID), times, health plan, survey type, provider fields, masked NPI, county, NT ID, Eligible/Ineligible, Outbound/Inbound, Group ID, # Records, Auto Fail, screen recording
+2. Call Quality	25	21 scores + 4 rollups
+3. System Quality	19	15 scores + 4 rollups
+4. Findings	7	QA Comments System, QA Comments Call, Final Status, Coaching, Call Duration, Non-Compliant Data, Non-Compliant Summary
+
+Final Status is one of No Error, Call Error, System Error or Auto-Fail.
+
+Also required:
+
+	•	A real-time ZT alert.
+	•	The anomaly report.
+	•	Low-confidence cases routed to human QA.
+
+8. Non-functional (the production-readiness list)
+
+	•	Scale: 2,500 calls per night within a 6-hour window, results ready by 8:00 AM next day (T+1).
+	•	Uptime: 99.5% from July 1 to December 31.
+	•	Security: AES-256 at rest, TLS 1.2+ in transit, NPI masked. NPI is PHI and cannot go to external cloud endpoints without a BAA and masking.
+	•	Config without redeploy (NFR-06): health plan master list, holiday calendar, Levenshtein thresholds, strict vs short plan names. Use config tables, not hardcoded lists.
+	•	Audit trail: keep evidence snippets and confidence for every score.
+	•	Fuzzy thresholds (BR-09): edit distance ≤2 by default, configurable.
+
+9. Open items that can block you
+
+	•	OQ-01: the dedup key.
+	•	OQ-02: audio access, a direct folder/API or manual zip drops.
+	•	OQ-03: full health plan names or short forms.
+	•	DEP-04 and DEP-05: the ZT routing list and the Ancillary modality rules.
+	•	Phase 2/M4 acceptance: ≥90% parameter-level agreement with human QA in the shadow run.
+
+Gaps to check against your current build
+
+I haven't re-checked your code for this, so treat it as a checklist. These BRD items are the ones I don't remember seeing in what we've built:
+
+	•	Dedup across health plans, and the # Records count.
+	•	The Call ID → phone + timestamp fallback, and the "Audio Missing" flag.
+	•	Dynamic scoring totals by survey type.
+	•	The four rollup columns (defects, defective points, accuracy).
+	•	Zero-tolerance auto-fail and the alert.
+	•	The 9 anomaly checks and the 16-scenario probing.
+	•	NPI masking. hi
+	•	Config-table-driven rules.
+	•	Batch scheduling at 2,500 calls per night.
+	•	The audit trail.
+
+Want me to turn this into a requirement-by-requirement checklist against your Ollama code, marking each item built, partial or missing? Which codebase should I check, Ollama or the Azure one?
